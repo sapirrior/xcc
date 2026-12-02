@@ -1,5 +1,5 @@
 # Compiled binaries & tests
-duet
+/duet
 *.exe
 *.test
 *.out
