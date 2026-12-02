@@ -1,0 +1,11 @@
+# Compiled binaries & tests
+duet
+*.exe
+*.test
+*.out
+
+# Local env & config
+.env
+.duet.json
+.duetrc
+.DS_Store
