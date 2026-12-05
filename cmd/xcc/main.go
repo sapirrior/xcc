@@ -113,7 +113,6 @@ func runProxy() {
 
 	env = append(env,
 		"ANTHROPIC_BASE_URL="+proxyURL,
-		"ANTHROPIC_API_KEY="+apiKey,
 		"CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1",
 		"CLAUDE_CODE_AUTO_COMPACT_WINDOW=190000",
 		// Suppress the auto-mode billing notice when the upstream cannot
@@ -127,6 +126,8 @@ func runProxy() {
 	)
 	if cfg.AuthToken != "" {
 		env = append(env, "ANTHROPIC_AUTH_TOKEN="+cfg.AuthToken)
+	} else {
+		env = append(env, "ANTHROPIC_API_KEY="+apiKey)
 	}
 	// Export any extra env vars from config before launching claude.
 	for k, v := range cfg.Env {
