@@ -87,6 +87,7 @@ type Request struct {
 	Tools           []Tool                            `json:"tools,omitempty"`
 	ToolChoice      json.RawMessage                   `json:"tool_choice,omitempty"`
 	Thinking        *ThinkingConfig                   `json:"thinking,omitempty"`
+	Safeguards      json.RawMessage                   `json:"safeguards,omitempty"`
 	ProviderOptions map[string]map[string]interface{} `json:"provider_options,omitempty"`
 }
 
@@ -109,11 +110,12 @@ type Usage struct {
 
 // Response is the canonical intermediate representation of a non-streaming LLM response.
 type Response struct {
-	ID         string         `json:"id"`
-	Model      string         `json:"model"`
-	Content    []ContentBlock `json:"content"`
-	StopReason string         `json:"stop_reason,omitempty"` // "end_turn", "max_tokens", "tool_use", "stop_sequence"
-	Usage      Usage          `json:"usage"`
+	ID             string         `json:"id"`
+	Model          string         `json:"model"`
+	Content        []ContentBlock `json:"content"`
+	StopReason     string         `json:"stop_reason,omitempty"` // "end_turn", "max_tokens", "tool_use", "stop_sequence"
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	Usage          Usage          `json:"usage"`
 }
 
 // StreamEventType identifies canonical streaming events.
@@ -131,15 +133,16 @@ const (
 
 // StreamEvent is a canonical streaming event emitted by outbound codecs and consumed by inbound codecs.
 type StreamEvent struct {
-	Type         StreamEventType `json:"type"`
-	Index        int             `json:"index,omitempty"`
-	MessageID    string          `json:"message_id,omitempty"`
-	Model        string          `json:"model,omitempty"`
-	Block        *ContentBlock   `json:"block,omitempty"`
-	DeltaText    string          `json:"delta_text,omitempty"`
-	DeltaThink   string          `json:"delta_think,omitempty"`
-	DeltaJSON    string          `json:"delta_json,omitempty"`
-	StopReason   string          `json:"stop_reason,omitempty"`
-	Usage        *Usage          `json:"usage,omitempty"`
-	ErrorMessage string          `json:"error_message,omitempty"`
+	Type            StreamEventType `json:"type"`
+	Index           int             `json:"index,omitempty"`
+	MessageID       string          `json:"message_id,omitempty"`
+	Model           string          `json:"model,omitempty"`
+	Block           *ContentBlock   `json:"block,omitempty"`
+	DeltaText       string          `json:"delta_text,omitempty"`
+	DeltaThink      string          `json:"delta_think,omitempty"`
+	DeltaJSON       string          `json:"delta_json,omitempty"`
+	StopReason      string          `json:"stop_reason,omitempty"`
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	Usage           *Usage          `json:"usage,omitempty"`
+	ErrorMessage    string          `json:"error_message,omitempty"`
 }

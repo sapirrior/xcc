@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"duet/internal/ir"
+	"xcc/internal/ir"
 )
 
 func TestEncodeRequest(t *testing.T) {
@@ -40,6 +40,50 @@ func TestEncodeRequest(t *testing.T) {
 	tc, ok := m["tool_choice"].(map[string]interface{})
 	if !ok || tc["type"] != "function" {
 		t.Fatalf("unexpected tool_choice: %v", m["tool_choice"])
+	}
+}
+
+func TestEncodeRequestStripsSafeguards(t *testing.T) {
+	// safeguards is Anthropic-specific. OpenAI-compatible upstreams reject it,
+	// so it must NOT be forwarded in the upstream request.
+	c := New()
+	req := &ir.Request{
+		Model:      "gpt-4.1",
+		Safeguards: json.RawMessage(`{"categories": ["jailbreak"]}`),
+		Messages: []ir.Message{
+			{Role: "user", Content: []ir.ContentBlock{{Type: ir.BlockText, Text: "hi"}}},
+		},
+	}
+
+	b, err := c.EncodeRequest(req)
+	if err != nil {
+		t.Fatalf("EncodeRequest failed: %v", err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	if _, ok := m["safeguards"]; ok {
+		t.Fatal("expected safeguards NOT in upstream request")
+	}
+}
+
+func TestDecodeResponseWithSafeguardResults(t *testing.T) {
+	c := New()
+	body := []byte(`{
+		"id": "chatcmpl-123",
+		"model": "gpt-4.1",
+		"safeguard_results": {"verdict": "allow"},
+		"choices": [
+			{"message": {"content": "hello"}, "finish_reason": "stop"}
+		]
+	}`)
+	resp, err := c.DecodeResponse(body, "fallback-model")
+	if err != nil {
+		t.Fatalf("DecodeResponse failed: %v", err)
+	}
+	if string(resp.SafeguardResults) != `{"verdict": "allow"}` {
+		t.Fatalf("expected safeguard_results passed through, got %s", resp.SafeguardResults)
 	}
 }
 

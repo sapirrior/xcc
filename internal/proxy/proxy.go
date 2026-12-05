@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"duet/internal/config"
-	"duet/internal/ir"
-	"duet/internal/protocol"
+	"xcc/internal/config"
+	"xcc/internal/ir"
+	"xcc/internal/protocol"
 )
 
 const maxRequestBodyBytes = 32 << 20 // 32 MiB
@@ -51,6 +51,175 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	return mux
+}
+
+func (s *Server) checkAuth(r *http.Request) error {
+	if s.cfg.AuthToken == "" {
+		return nil
+	}
+	// Clients authenticate via Authorization: Bearer <token> or x-api-key: <token>.
+	provided := r.Header.Get("Authorization")
+	if provided == "" {
+		provided = r.Header.Get("X-Api-Key")
+	}
+	if provided == "" {
+		return fmt.Errorf("missing authentication")
+	}
+	token := strings.TrimPrefix(provided, "Bearer ")
+	if token != s.cfg.AuthToken {
+		return fmt.Errorf("invalid authentication token")
+	}
+	return nil
+}
+
+// selectModel picks the upstream model based on the Claude Code tier hint in
+// req.Model, falling back to the configured default model.
+func selectModel(reqModel string, cfg *config.Config) string {
+	lower := strings.ToLower(reqModel)
+	switch {
+	case strings.Contains(lower, "fable"):
+		if cfg.ModelFable != "" {
+			return cfg.ModelFable
+		}
+	case strings.Contains(lower, "opus"):
+		if cfg.ModelOpus != "" {
+			return cfg.ModelOpus
+		}
+	case strings.Contains(lower, "sonnet"):
+		if cfg.ModelSonnet != "" {
+			return cfg.ModelSonnet
+		}
+	case strings.Contains(lower, "haiku"):
+		if cfg.ModelHaiku != "" {
+			return cfg.ModelHaiku
+		}
+	}
+	if cfg.Model != "" {
+		return cfg.Model
+	}
+	return reqModel
+}
+
+// applyReasoningOverride forces a reasoning level on the request when the
+// operator has configured an override (off/low/medium/high/xhigh/max).
+// "from-client" (default) leaves the client's thinking untouched.
+func applyReasoningOverride(reqIR *ir.Request, override string) {
+	switch strings.ToLower(override) {
+	case "from-client", "inherit", "":
+		return
+	case "off":
+		reqIR.Thinking = &ir.ThinkingConfig{Level: ir.ThinkingNone, BudgetTokens: 0}
+	default:
+		if reqIR.Thinking == nil {
+			reqIR.Thinking = &ir.ThinkingConfig{}
+		}
+		reqIR.Thinking.Level = ir.ThinkingLevel(override)
+	}
+}
+
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	if err := s.checkAuth(r); err != nil {
+		s.writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "failed to read request body")
+		return
+	}
+	if len(body) > maxRequestBodyBytes {
+		s.writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+
+	reqIR, err := s.in.DecodeRequest(r, body)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// Apply tier-based model routing and reasoning override.
+	reqIR.Model = selectModel(reqIR.Model, s.cfg)
+	applyReasoningOverride(reqIR, s.cfg.ReasoningOverride)
+
+	// Try the routed model, then each fallback in order until one succeeds.
+	modelsToTry := append([]string{reqIR.Model}, s.cfg.FallbackModels...)
+	var lastErr error
+	for _, m := range modelsToTry {
+		reqIR.Model = m
+		if err := s.forwardOnce(w, r, reqIR); err != nil {
+			lastErr = err
+			if s.cfg.Debug {
+				slog.Debug("model attempt failed", "model", m, "err", err)
+			}
+			continue
+		}
+		return // success
+	}
+	s.writeError(w, http.StatusBadGateway, fmt.Sprintf("all upstream models failed: %v", lastErr))
+}
+
+// forwardOnce performs a single upstream attempt for the given model. It
+// returns nil on success, or an error that signals the caller should try the
+// next fallback model.
+func (s *Server) forwardOnce(w http.ResponseWriter, r *http.Request, reqIR *ir.Request) error {
+	upBody, err := s.out.EncodeRequest(reqIR)
+	if err != nil {
+		return fmt.Errorf("encode request: %w", err)
+	}
+
+	upURL := s.out.EndpointPath(s.cfg.UpstreamBaseURL, reqIR)
+	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(upBody))
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	s.out.ApplyAuth(upReq.Header, s.cfg.UpstreamAPIKey, reqIR)
+
+	if s.cfg.Debug {
+		slog.Debug("forwarding request", "url", upURL, "model", reqIR.Model, "stream", reqIR.Stream)
+	}
+
+	upResp, err := s.client.Do(upReq)
+	if err != nil {
+		return fmt.Errorf("upstream error: %w", err)
+	}
+	defer upResp.Body.Close()
+
+	if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(upResp.Body)
+		return fmt.Errorf("upstream %d: %s", upResp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	if reqIR.Stream {
+		if err := s.handleStream(w, upResp.Body, reqIR.Model); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	respBody, err := io.ReadAll(upResp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read upstream response: %w", err)
+	}
+	respIR, err := s.out.DecodeResponse(respBody, reqIR.Model)
+	if err != nil {
+		return fmt.Errorf("decode response: %w", err)
+	}
+	outBytes, status, err := s.in.EncodeResponse(respIR)
+	if err != nil {
+		return fmt.Errorf("encode response: %w", err)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(outBytes)
+	return nil
 }
 
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
@@ -93,90 +262,10 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(outBytes)
 }
 
-func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		s.writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, "failed to read request body")
-		return
-	}
-	if len(body) > maxRequestBodyBytes {
-		s.writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
-		return
-	}
-
-	reqIR, err := s.in.DecodeRequest(r, body)
-	if err != nil {
-		s.writeError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	upBody, err := s.out.EncodeRequest(reqIR)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	upURL := s.out.EndpointPath(s.cfg.UpstreamBaseURL, reqIR)
-	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, upURL, bytes.NewReader(upBody))
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	upReq.Header.Set("Content-Type", "application/json")
-	s.out.ApplyAuth(upReq.Header, s.cfg.UpstreamAPIKey, reqIR)
-
-	if s.cfg.Debug {
-		slog.Debug("forwarding request", "url", upURL, "model", reqIR.Model, "stream", reqIR.Stream)
-	}
-
-	upResp, err := s.client.Do(upReq)
-	if err != nil {
-		s.writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream error: %v", err))
-		return
-	}
-	defer upResp.Body.Close()
-
-	if upResp.StatusCode < 200 || upResp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(upResp.Body)
-		s.writeError(w, upResp.StatusCode, fmt.Sprintf("upstream %d: %s", upResp.StatusCode, strings.TrimSpace(string(errBody))))
-		return
-	}
-
-	if reqIR.Stream {
-		s.handleStream(w, upResp.Body, reqIR.Model)
-		return
-	}
-
-	respBody, err := io.ReadAll(upResp.Body)
-	if err != nil {
-		s.writeError(w, http.StatusBadGateway, "failed to read upstream response")
-		return
-	}
-	respIR, err := s.out.DecodeResponse(respBody, reqIR.Model)
-	if err != nil {
-		s.writeError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	outBytes, status, err := s.in.EncodeResponse(respIR)
-	if err != nil {
-		s.writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_, _ = w.Write(outBytes)
-}
-
-func (s *Server) handleStream(w http.ResponseWriter, body io.Reader, fallbackModel string) {
+func (s *Server) handleStream(w http.ResponseWriter, body io.Reader, fallbackModel string) error {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		s.writeError(w, http.StatusInternalServerError, "streaming unsupported")
-		return
+		return fmt.Errorf("streaming unsupported")
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -209,7 +298,7 @@ func (s *Server) handleStream(w http.ResponseWriter, body io.Reader, fallbackMod
 		}
 		if data == "[DONE]" {
 			emit(decoder.Done())
-			return
+			return nil
 		}
 		events, err := decoder.Feed(data)
 		if err != nil {
@@ -225,9 +314,10 @@ func (s *Server) handleStream(w http.ResponseWriter, body io.Reader, fallbackMod
 			slog.Debug("stream read error", "err", err)
 		}
 		emit([]*ir.StreamEvent{{Type: ir.EventError, ErrorMessage: err.Error()}})
-		return
+		return nil
 	}
 	emit(decoder.Done())
+	return nil
 }
 
 func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {

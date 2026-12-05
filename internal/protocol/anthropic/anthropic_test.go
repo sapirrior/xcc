@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"duet/internal/ir"
+	"xcc/internal/ir"
 )
 
 func TestDecodeRequest(t *testing.T) {
@@ -40,6 +40,53 @@ func TestDecodeRequest(t *testing.T) {
 	}
 }
 
+func TestDecodeRequestWithSafeguards(t *testing.T) {
+	body := `{
+		"model": "claude-sonnet-4-5",
+		"safeguards": {"categories": ["jailbreak"]},
+		"messages": [
+			{"role": "user", "content": "Hello"}
+		]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+
+	c := New()
+	got, err := c.DecodeRequest(req, []byte(body))
+	if err != nil {
+		t.Fatalf("DecodeRequest failed: %v", err)
+	}
+	if string(got.Safeguards) != `{"categories": ["jailbreak"]}` {
+		t.Fatalf("expected safeguards passed through, got %s", got.Safeguards)
+	}
+}
+
+func TestEncodeResponseWithSafeguardResults(t *testing.T) {
+	c := New()
+	b, status, err := c.EncodeResponse(&ir.Response{
+		Model:   "test-model",
+		Content: []ir.ContentBlock{{Type: ir.BlockText, Text: "hi"}},
+		SafeguardResults: json.RawMessage(`{"verdict": "allow"}`),
+	})
+	if err != nil || status != http.StatusOK {
+		t.Fatalf("EncodeResponse failed: %v (status %d)", err, status)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	sr, ok := m["safeguard_results"]
+	if !ok {
+		t.Fatal("expected safeguard_results in response")
+	}
+	srMap, ok := sr.(map[string]interface{})
+	if !ok {
+		t.Fatalf("safeguard_results is not a map: %T", sr)
+	}
+	if srMap["verdict"] != "allow" {
+		t.Fatalf("unexpected safeguard_results verdict: %v", srMap["verdict"])
+	}
+}
+
 func TestEncodeResponseDefaults(t *testing.T) {
 	c := New()
 	b, status, err := c.EncodeResponse(&ir.Response{
@@ -53,7 +100,7 @@ func TestEncodeResponseDefaults(t *testing.T) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatalf("invalid json: %v", err)
 	}
-	if m["id"] != "msg_duet" || m["stop_reason"] != "end_turn" {
+	if m["id"] != "msg_xcc" || m["stop_reason"] != "end_turn" {
 		t.Fatalf("unexpected defaults: id=%v stop_reason=%v", m["id"], m["stop_reason"])
 	}
 }

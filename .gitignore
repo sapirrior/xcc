@@ -1,11 +1,11 @@
 # Compiled binaries & tests
-/duet
+/xcc
 *.exe
 *.test
 *.out
 
 # Local env & config
 .env
-.duet.json
-.duetrc
+.xcc.json
+.xccrc
 .DS_Store

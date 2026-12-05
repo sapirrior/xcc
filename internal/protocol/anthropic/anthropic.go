@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"duet/internal/ir"
-	"duet/internal/protocol"
+	"xcc/internal/ir"
+	"xcc/internal/protocol"
 )
 
 // Codec implements protocol.InboundCodec for Anthropic Messages API (/v1/messages).
@@ -29,6 +29,7 @@ type apiRequest struct {
 	Tools         []apiTool       `json:"tools,omitempty"`
 	ToolChoice    json.RawMessage `json:"tool_choice,omitempty"`
 	Thinking      *apiThinking    `json:"thinking,omitempty"`
+	Safeguards    json.RawMessage `json:"safeguards,omitempty"`
 }
 
 type apiThinking struct {
@@ -83,6 +84,7 @@ func (c *Codec) DecodeRequest(r *http.Request, body []byte) (*ir.Request, error)
 		StopSequences: req.StopSequences,
 		Stream:        req.Stream,
 		ToolChoice:    req.ToolChoice,
+		Safeguards:    req.Safeguards,
 	}
 
 	if beta := r.Header.Get("anthropic-beta"); beta != "" {
@@ -217,7 +219,7 @@ func (c *Codec) EncodeResponse(resp *ir.Response) ([]byte, int, error) {
 	}
 	id := resp.ID
 	if id == "" {
-		id = "msg_duet"
+		id = "msg_xcc"
 	}
 	stopReason := resp.StopReason
 	if stopReason == "" {
@@ -236,6 +238,9 @@ func (c *Codec) EncodeResponse(resp *ir.Response) ([]byte, int, error) {
 			"input_tokens":  resp.Usage.InputTokens,
 			"output_tokens": resp.Usage.OutputTokens,
 		},
+	}
+	if len(resp.SafeguardResults) > 0 {
+		payload["safeguard_results"] = resp.SafeguardResults
 	}
 	data, err := json.Marshal(payload)
 	return data, http.StatusOK, err
@@ -256,7 +261,7 @@ func (c *Codec) EncodeStreamEvent(ev *ir.StreamEvent) [][]byte {
 	case ir.EventMessageStart:
 		id := ev.MessageID
 		if id == "" {
-			id = "msg_duet"
+			id = "msg_xcc"
 		}
 		emit("message_start", map[string]interface{}{
 			"type": "message_start",
@@ -317,9 +322,13 @@ func (c *Codec) EncodeStreamEvent(ev *ir.StreamEvent) [][]byte {
 		if ev.StopReason != "" {
 			sr = ev.StopReason
 		}
+		delta := map[string]interface{}{"stop_reason": sr, "stop_sequence": nil}
+		if len(ev.SafeguardResults) > 0 {
+			delta["safeguard_results"] = ev.SafeguardResults
+		}
 		emit("message_delta", map[string]interface{}{
 			"type":  "message_delta",
-			"delta": map[string]interface{}{"stop_reason": sr, "stop_sequence": nil},
+			"delta": delta,
 			"usage": usage,
 		})
 	case ir.EventMessageStop:

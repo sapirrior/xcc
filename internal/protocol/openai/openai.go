@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"strings"
 
-	"duet/internal/ir"
-	"duet/internal/protocol"
+	"xcc/internal/ir"
+	"xcc/internal/protocol"
 )
 
 // Codec implements protocol.OutboundCodec for OpenAI Chat Completions API.
@@ -146,6 +146,10 @@ func (c *Codec) EncodeRequest(req *ir.Request) ([]byte, error) {
 			payload["reasoning_effort"] = raw
 		}
 	}
+
+	// safeguards is an Anthropic-specific auto-mode field. OpenAI-compatible
+	// upstreams do not understand it and will reject the request with 400.
+	// It is intentionally NOT forwarded to the upstream.
 
 	return json.Marshal(payload)
 }
@@ -310,8 +314,9 @@ func translateMessage(m ir.Message) []chatMessage {
 }
 
 type chatResponse struct {
-	ID      string `json:"id"`
-	Model   string `json:"model"`
+	ID             string `json:"id"`
+	Model          string `json:"model"`
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
 	Choices []struct {
 		Message struct {
 			Content          string     `json:"content"`
@@ -336,8 +341,9 @@ func (c *Codec) DecodeResponse(body []byte, fallbackModel string) (*ir.Response,
 		model = fallbackModel
 	}
 	out := &ir.Response{
-		ID:    resp.ID,
-		Model: model,
+		ID:             resp.ID,
+		Model:          model,
+		SafeguardResults: resp.SafeguardResults,
 		Usage: ir.Usage{
 			InputTokens:  resp.Usage.PromptTokens,
 			OutputTokens: resp.Usage.CompletionTokens,
@@ -397,14 +403,16 @@ const (
 )
 
 type streamDecoder struct {
-	fallbackModel  string
-	messageStarted bool
-	activeBlock    blockKind
-	activeIndex    int
-	nextIndex      int
-	activeToolID   string
-	stopReason     string
-	usage          ir.Usage
+	fallbackModel     string
+	messageStarted    bool
+	activeBlock       blockKind
+	activeIndex       int
+	nextIndex         int
+	activeToolID      string
+	stopReason        string
+	usage             ir.Usage
+	safeguardResults  json.RawMessage
+	safeguardSeen     bool
 }
 
 type streamChunk struct {
@@ -422,7 +430,8 @@ type streamChunk struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 	} `json:"usage"`
-	Error *struct {
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
+	Error            *struct {
 		Message string `json:"message"`
 	} `json:"error"`
 }
@@ -458,6 +467,10 @@ func (s *streamDecoder) Feed(data string) ([]*ir.StreamEvent, error) {
 			InputTokens:  chunk.Usage.PromptTokens,
 			OutputTokens: chunk.Usage.CompletionTokens,
 		}
+	}
+	if chunk.SafeguardResults != nil && !s.safeguardSeen {
+		s.safeguardResults = chunk.SafeguardResults
+		s.safeguardSeen = true
 	}
 
 	if len(chunk.Choices) == 0 {
@@ -552,7 +565,8 @@ func (s *streamDecoder) Done() []*ir.StreamEvent {
 		events = append(events, &ir.StreamEvent{
 			Type:       ir.EventMessageDelta,
 			StopReason: sr,
-			Usage:      &s.usage,
+			Usage:           &s.usage,
+				SafeguardResults: s.safeguardResults,
 		})
 		events = append(events, &ir.StreamEvent{
 			Type: ir.EventMessageStop,

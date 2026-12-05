@@ -3,7 +3,7 @@ package protocol
 import (
 	"net/http"
 
-	"duet/internal/ir"
+	"xcc/internal/ir"
 )
 
 // Route defines an HTTP path and method handled by an InboundCodec.
