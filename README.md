@@ -15,7 +15,8 @@ Inspired by [free-claude-code (FCC)](https://github.com/heyogeshcode/free-claude
   - `GET /v1/models`
   - `GET /health`
 - **Tool Calling, Vision & Reasoning**: `tool_use`/`tool_result`, `tool_choice`, `image` blocks, and `thinking` ↔ `reasoning_effort`.
-- **Claude-Tier Model Routing**: Route `fable`/`opus`/`sonnet`/`haiku` to different upstream models, with a root default and ordered fallback models on failure.
+- **Single Upstream Model**: Routes all Claude Code tiers to one configured upstream model. Tier-specific model mapping is handled by Claude Code via `ANTHROPIC_MODEL_*` environment variables (set in the config `env` map).
+- **Fallback Models**: Ordered list of backup models tried when the primary upstream fails.
 - **Proxy Auth**: Optional bearer token (`ANTHROPIC_AUTH_TOKEN`) to protect the local proxy.
 - **Reasoning Override**: Force `off`/`low`/`medium`/`high`/`xhigh`/`max`, or leave it `from-client`.
 - **Auto-Launcher**: Starts the local proxy and launches `claude` with `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and gateway env vars injected, shutting down cleanly when `claude` exits. Sets `CLAUDE_CODE_AUTO_MODE_SERVER=0` to suppress the auto-mode billing notice when the upstream cannot run Anthropic's server-side safety classifier checks.
@@ -185,13 +186,13 @@ claude
 ```text
 cmd/xcc/                     CLI entrypoint & claude launcher
 internal/
-  config/                    ~/.xcc.json & env loader (+ tier routing config)
+  config/                    ~/.xcc.json & env loader
   ir/                        Canonical IR (messages, tools, thinking, provider_options)
   protocol/
     codec.go                 InboundCodec / OutboundCodec / StreamDecoder interfaces
     anthropic/               anthropic-messages codec
     openai/                  openai-completions codec
-  proxy/                     HTTP/SSE proxy engine (auth, tier routing, fallbacks)
+  proxy/                     HTTP/SSE proxy engine (auth, fallbacks)
 ```
 
 ## Development
