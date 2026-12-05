@@ -32,14 +32,12 @@ func TestLoadEnvOverrides(t *testing.T) {
 	os.Setenv("XCC_PORT", "9999")
 	os.Setenv("XCC_AUTH_TOKEN", "test-token-123")
 	os.Setenv("XCC_MODEL", "openrouter/auto")
-	os.Setenv("XCC_MODEL_FABLE", "fable-model")
 	os.Setenv("XCC_REASONING_OVERRIDE", "high")
 	defer func() {
 		os.Unsetenv("XCC_BIND")
 		os.Unsetenv("XCC_PORT")
 		os.Unsetenv("XCC_AUTH_TOKEN")
 		os.Unsetenv("XCC_MODEL")
-		os.Unsetenv("XCC_MODEL_FABLE")
 		os.Unsetenv("XCC_REASONING_OVERRIDE")
 	}()
 
@@ -58,9 +56,6 @@ func TestLoadEnvOverrides(t *testing.T) {
 	}
 	if cfg.Model != "openrouter/auto" {
 		t.Fatalf("expected model openrouter/auto, got %q", cfg.Model)
-	}
-	if cfg.ModelFable != "fable-model" {
-		t.Fatalf("expected model_fable fable-model, got %q", cfg.ModelFable)
 	}
 	if cfg.ReasoningOverride != "high" {
 		t.Fatalf("expected reasoning high, got %q", cfg.ReasoningOverride)

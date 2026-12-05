@@ -19,28 +19,24 @@ func testConfig() *config.Config {
 		Port:               "3000",
 		UpstreamBaseURL:    "http://127.0.0.1:1",
 		Model:              "default-model",
-		ModelFable:         "fable-model",
-		ModelOpus:          "opus-model",
-		ModelSonnet:        "sonnet-model",
-		ModelHaiku:         "haiku-model",
 		FallbackModels:     []string{"fallback-1", "fallback-2"},
 		AuthToken:          "secret-token",
 		ReasoningOverride:  "from-client",
 	}
 }
 
-func TestSelectModelTierRouting(t *testing.T) {
+func TestSelectModelAlwaysReturnsConfiguredModel(t *testing.T) {
 	cfg := testConfig()
 	cases := []struct {
 		req   string
 		want  string
 	}{
-		{"claude-fable-4-5", "fable-model"},
-		{"claude-opus-4-6", "opus-model"},
-		{"claude-sonnet-4-5", "sonnet-model"},
-		{"claude-haiku-3-5", "haiku-model"},
-		{"unknown-model", "default-model"},   // no override -> default model
-		{"", "default-model"},                 // empty -> default model
+		{"claude-fable-4-5", "default-model"},
+		{"claude-opus-4-6", "default-model"},
+		{"claude-sonnet-4-5", "default-model"},
+		{"claude-haiku-3-5", "default-model"},
+		{"unknown-model", "default-model"},
+		{"", "default-model"},
 	}
 	for _, c := range cases {
 		got := selectModel(c.req, cfg)
@@ -50,7 +46,7 @@ func TestSelectModelTierRouting(t *testing.T) {
 	}
 }
 
-func TestSelectModelNoOverrideFallsBackToRequestModel(t *testing.T) {
+func TestSelectModelNoOverridePassthroughsRequestModel(t *testing.T) {
 	cfg := testConfig()
 	cfg.Model = "" // no default model
 	if got := selectModel("some-random-model", cfg); got != "some-random-model" {

@@ -17,10 +17,6 @@ type Config struct {
 	UpstreamAPIKey     string   `json:"upstream_api_key"`
 	AuthToken          string   `json:"auth_token"`       // bearer token clients must send (ANTHROPIC_AUTH_TOKEN)
 	Model              string   `json:"model"`            // default model used for every request
-	ModelFable         string   `json:"model_fable"`      // override for the fable tier
-	ModelOpus          string   `json:"model_opus"`       // override for the opus tier
-	ModelSonnet        string   `json:"model_sonnet"`     // override for the sonnet tier
-	ModelHaiku         string   `json:"model_haiku"`      // override for the haiku tier
 	FallbackModels     []string `json:"fallback_models"`  // tried in order when the primary upstream fails
 	Env                map[string]string
 	Debug              bool   `json:"debug"`
@@ -76,10 +72,6 @@ func Load(path string) (*Config, error) {
 	override("UPSTREAM_API_KEY", &cfg.UpstreamAPIKey)
 	override("XCC_AUTH_TOKEN", &cfg.AuthToken)
 	override("XCC_MODEL", &cfg.Model)
-	override("XCC_MODEL_FABLE", &cfg.ModelFable)
-	override("XCC_MODEL_OPUS", &cfg.ModelOpus)
-	override("XCC_MODEL_SONNET", &cfg.ModelSonnet)
-	override("XCC_MODEL_HAIKU", &cfg.ModelHaiku)
 	override("XCC_REASONING_OVERRIDE", &cfg.ReasoningOverride)
 
 	cfg.UpstreamBaseURL = strings.TrimRight(cfg.UpstreamBaseURL, "/")

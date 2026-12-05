@@ -72,28 +72,10 @@ func (s *Server) checkAuth(r *http.Request) error {
 	return nil
 }
 
-// selectModel picks the upstream model based on the Claude Code tier hint in
-// req.Model, falling back to the configured default model.
+// selectModel returns the configured upstream model. xcc uses a single model
+// for all Claude Code tiers; tier-specific routing is left to Claude Code
+// itself via ANTHROPIC_MODEL_* environment variables.
 func selectModel(reqModel string, cfg *config.Config) string {
-	lower := strings.ToLower(reqModel)
-	switch {
-	case strings.Contains(lower, "fable"):
-		if cfg.ModelFable != "" {
-			return cfg.ModelFable
-		}
-	case strings.Contains(lower, "opus"):
-		if cfg.ModelOpus != "" {
-			return cfg.ModelOpus
-		}
-	case strings.Contains(lower, "sonnet"):
-		if cfg.ModelSonnet != "" {
-			return cfg.ModelSonnet
-		}
-	case strings.Contains(lower, "haiku"):
-		if cfg.ModelHaiku != "" {
-			return cfg.ModelHaiku
-		}
-	}
 	if cfg.Model != "" {
 		return cfg.Model
 	}
