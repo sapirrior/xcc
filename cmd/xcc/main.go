@@ -163,7 +163,6 @@ func runConfig(args []string) {
 		fmt.Fprintln(os.Stderr, "  xcc config set upstream_api_key $NVIDIA_API_KEY")
 		fmt.Fprintln(os.Stderr, "  xcc config set model nvidia/nemotron-3.5-super-vl-120b-a12b")
 		fmt.Fprintln(os.Stderr, "  xcc config set env.ANTHROPIC_MODEL nvidia/nemotron-3.5-super-vl-120b-a12b")
-		fmt.Fprintln(os.Stderr, "  xcc config remove model_fable")
 		os.Exit(1)
 	}
 
@@ -289,7 +288,6 @@ func printHelp() {
 	fmt.Println("  xcc config set upstream_api_key $NVIDIA_API_KEY")
 	fmt.Println("  xcc config set model nvidia/nemotron-3.5-super-vl-120b-a12b")
 	fmt.Println("  xcc config set env.ANTHROPIC_MODEL nvidia/nemotron-3.5-super-vl-120b-a12b")
-	fmt.Println("  xcc config remove model_fable")
 	fmt.Println("")
 	fmt.Println("Run 'xcc' with no arguments to start the proxy and launch Claude Code.")
 }

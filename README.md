@@ -62,7 +62,6 @@ xcc config get upstream_base_url
 xcc config set upstream_base_url https://integrate.api.nvidia.com/v1
 xcc config set upstream_api_key $NVIDIA_API_KEY
 xcc config set model nvidia/nemotron-3.5-super-vl-120b-a12b
-xcc config set model_fable nvidia/nemotron-3.5-super-vl-120b-a12b
 
 # Set nested values (e.g. inside the "env" map) with dot notation
 xcc config set env.ANTHROPIC_MODEL nvidia/nemotron-3.5-super-vl-120b-a12b
@@ -71,7 +70,6 @@ xcc config set env.ANTHROPIC_MODEL nvidia/nemotron-3.5-super-vl-120b-a12b
 xcc config set fallback_models model-a,model-b,model-c
 
 # Remove a value
-xcc config remove model_fable
 xcc config remove env.ANTHROPIC_MODEL
 ```
 
@@ -85,8 +83,6 @@ xcc config remove env.ANTHROPIC_MODEL
   "upstream_api_key": "$NVIDIA_API_KEY",
   "auth_token": "xcc-proxy",
   "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-  "model_fable": "nvidia/nemotron-3.5-super-vl-120b-a12b",
-  "model_sonnet": "nvidia/nemotron-3.5-lightning-30b-a3b",
   "fallback_models": [
     "nvidia/nemotron-3.5-super-vl-120b-a12b"
   ],
@@ -110,10 +106,6 @@ xcc config remove env.ANTHROPIC_MODEL
 | `upstream_api_key` | `UPSTREAM_API_KEY` | — | Upstream API key (supports `$VAR` expansion) |
 | `auth_token` | `XCC_AUTH_TOKEN` | — | Bearer token clients must send (`ANTHROPIC_AUTH_TOKEN`) |
 | `model` | `XCC_MODEL` | — | Default model for every request |
-| `model_fable` | `XCC_MODEL_FABLE` | — | Override for Claude's fable tier |
-| `model_opus` | `XCC_MODEL_OPUS` | — | Override for Claude's opus tier |
-| `model_sonnet` | `XCC_MODEL_SONNET` | — | Override for Claude's sonnet tier |
-| `model_haiku` | `XCC_MODEL_HAIKU` | — | Override for Claude's haiku tier |
 | `fallback_models` | — | — | Ordered models tried when the primary fails |
 | `env` | — | — | Map of extra env vars exported before launching `claude` |
 | `reasoning_override` | `XCC_REASONING_OVERRIDE` | `from-client` | `off`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`\|`inherit`\|`from-client` |
