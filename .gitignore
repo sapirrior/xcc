@@ -1,5 +1,6 @@
 # Compiled binaries & tests
 /xcc
+/target/
 *.exe
 *.test
 *.out

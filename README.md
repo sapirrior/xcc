@@ -1,6 +1,6 @@
 # xcc
 
-**`xcc`** (extended Claude Code) is a zero-dependency Go LLM protocol proxy and launcher. It translates API traffic between Claude Code and any OpenAI-compatible upstream through a canonical Intermediate Representation (IR), and can automatically launch **Claude Code** (`claude`) wired directly to the local proxy.
+**`xcc`** (extended Claude Code) is a lightweight Rust LLM protocol proxy and launcher. It translates API traffic between Claude Code and any OpenAI-compatible upstream, and can automatically launch **Claude Code** (`claude`) wired directly to the local proxy.
 
 Inspired by [free-claude-code (FCC)](https://github.com/heyogeshcode/free-claude-code) but written in Go with the standard library only — no Python, no heavy toolchain.
 
@@ -28,16 +28,16 @@ Inspired by [free-claude-code (FCC)](https://github.com/heyogeshcode/free-claude
 ### Build from source
 
 ```bash
-go build -o xcc ./cmd/xcc
+cargo build --release
 ```
 
 ### Install to `PATH`
 
 ```bash
-go install ./cmd/xcc
+cargo install --path .
 ```
 
-Make sure `$(go env GOPATH)/bin` (usually `~/go/bin`) is in your `PATH`.
+Make sure `~/.cargo/bin` is in your `PATH`.
 
 ---
 
@@ -159,6 +159,10 @@ ANTHROPIC_AUTH_TOKEN=xcc-proxy claude
 
 ## Troubleshooting
 
+### Troubleshooting & Logs
+
+In launch mode, `xcc` writes one summary line per request to **`~/.xcc.log`** (truncated at 5 MB on startup). Read `~/.xcc.log` when debugging failed requests or upstream errors. In `--no-launch` mode, logs are written to stderr.
+
 ### `ECONNREFUSED` when running `xcc`
 Check [`~/.claude/settings.json`](file:///data/data/com.termux/files/home/.claude/settings.json). If `"ANTHROPIC_BASE_URL"` is hardcoded there to another port, it will override `xcc`'s injected `ANTHROPIC_BASE_URL`. Remove `"ANTHROPIC_BASE_URL"` and `"ANTHROPIC_API_KEY"` from `~/.claude/settings.json` so `xcc` manages them.
 
@@ -184,21 +188,26 @@ claude
 ## Project Layout
 
 ```text
-cmd/xcc/                     CLI entrypoint & claude launcher
-internal/
-  config/                    ~/.xcc.json & env loader
-  ir/                        Canonical IR (messages, tools, thinking, provider_options)
-  protocol/
-    codec.go                 InboundCodec / OutboundCodec / StreamDecoder interfaces
-    anthropic/               anthropic-messages codec
-    openai/                  openai-completions codec
-  proxy/                     HTTP/SSE proxy engine (auth, fallbacks)
+src/
+  main.rs                    CLI entrypoint
+  cli.rs                     Flag & subcommand parser
+  config.rs                  ~/.xcc.json, env loader, URL resolver
+  log.rs                     Stderr / ~/.xcc.log logger
+  http.rs                    Minimal HTTP/1.1 & SSE writer
+  server.rs                  yokio accept loop, routes, auth, handlers
+  upstream.rs                ureq HTTP client
+  launch.rs                  claude process launcher
+  translate/                 Pure Anthropic <-> OpenAI translators
+tests/
+  launcher.rs                Launcher & log truncation tests
+  streaming.rs               Streaming & SSE validator tests
 ```
 
 ## Development
 
 ```bash
-go test -v ./...
-go vet ./...
-go build -o xcc ./cmd/xcc
+cargo fmt
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
 ```
