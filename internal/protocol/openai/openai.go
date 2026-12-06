@@ -265,10 +265,15 @@ func translateMessage(m ir.Message) []chatMessage {
 				}
 			case ir.BlockToolResult:
 				flushParts()
+				var content interface{} = b.Content
+				if b.Content == "" {
+					// Preserve `"content": ""` instead of omitting it via omitempty.
+					content = json.RawMessage(`""`)
+				}
 				out = append(out, chatMessage{
 					Role:       "tool",
 					ToolCallID: b.ToolUseID,
-					Content:    b.Content,
+					Content:    content,
 				})
 			}
 		}
@@ -314,10 +319,10 @@ func translateMessage(m ir.Message) []chatMessage {
 }
 
 type chatResponse struct {
-	ID             string `json:"id"`
-	Model          string `json:"model"`
+	ID               string          `json:"id"`
+	Model            string          `json:"model"`
 	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
-	Choices []struct {
+	Choices          []struct {
 		Message struct {
 			Content          string     `json:"content"`
 			ReasoningContent string     `json:"reasoning_content"`
@@ -341,8 +346,8 @@ func (c *Codec) DecodeResponse(body []byte, fallbackModel string) (*ir.Response,
 		model = fallbackModel
 	}
 	out := &ir.Response{
-		ID:             resp.ID,
-		Model:          model,
+		ID:               resp.ID,
+		Model:            model,
 		SafeguardResults: resp.SafeguardResults,
 		Usage: ir.Usage{
 			InputTokens:  resp.Usage.PromptTokens,
@@ -372,6 +377,9 @@ func (c *Codec) DecodeResponse(body []byte, fallbackModel string) (*ir.Response,
 			})
 		}
 		out.StopReason = mapStopReason(ch.FinishReason)
+		if len(ch.Message.ToolCalls) > 0 && (out.StopReason == "" || out.StopReason == "end_turn") {
+			out.StopReason = "tool_use"
+		}
 	}
 	return out, nil
 }
@@ -402,17 +410,28 @@ const (
 	blockTool
 )
 
+type pendingTool struct {
+	index int
+	id    string
+	name  string
+	args  strings.Builder
+}
+
 type streamDecoder struct {
-	fallbackModel     string
-	messageStarted    bool
-	activeBlock       blockKind
-	activeIndex       int
-	nextIndex         int
-	activeToolID      string
-	stopReason        string
-	usage             ir.Usage
-	safeguardResults  json.RawMessage
-	safeguardSeen     bool
+	fallbackModel    string
+	messageStarted   bool
+	activeBlock      blockKind
+	activeIndex      int
+	nextIndex        int
+	activeToolIdx    int
+	activeToolID     string
+	hasToolCalls     bool
+	pendingTools     map[int]*pendingTool
+	pendingOrder     []int
+	stopReason       string
+	usage            ir.Usage
+	safeguardResults json.RawMessage
+	safeguardSeen    bool
 }
 
 type streamChunk struct {
@@ -500,6 +519,37 @@ func (s *streamDecoder) Feed(data string) ([]*ir.StreamEvent, error) {
 	}
 
 	for _, tc := range ch.Delta.ToolCalls {
+		events = append(events, s.handleToolDelta(tc)...)
+	}
+
+	return events, nil
+}
+
+func (s *streamDecoder) handleToolDelta(tc toolCall) []*ir.StreamEvent {
+	// If we are not currently in a tool block, or we are in the same tool index,
+	// stream directly.
+	if s.activeBlock != blockTool {
+		id := tc.ID
+		if id == "" {
+			id = fmt.Sprintf("call_%d", tc.Index)
+		}
+		s.activeToolIdx = tc.Index
+		s.hasToolCalls = true
+		events := s.ensureBlock(blockTool, id, tc.Function.Name)
+		if tc.Function.Arguments != "" {
+			events = append(events, &ir.StreamEvent{
+				Type:      ir.EventContentBlockDelta,
+				Index:     s.activeIndex,
+				DeltaJSON: tc.Function.Arguments,
+			})
+		}
+		return events
+	}
+
+	if tc.Index == s.activeToolIdx {
+		// Same active tool call: only start a new block if a distinct non-empty ID
+		// appears on the same index (some providers reuse index 0 sequentially).
+		var events []*ir.StreamEvent
 		if tc.ID != "" && tc.ID != s.activeToolID {
 			events = append(events, s.ensureBlock(blockTool, tc.ID, tc.Function.Name)...)
 		}
@@ -510,9 +560,36 @@ func (s *streamDecoder) Feed(data string) ([]*ir.StreamEvent, error) {
 				DeltaJSON: tc.Function.Arguments,
 			})
 		}
+		return events
 	}
 
-	return events, nil
+	// Parallel tool call with a different index while another tool is active:
+	// buffer it so interleaved chunks don't corrupt the active block's JSON.
+	if s.pendingTools == nil {
+		s.pendingTools = make(map[int]*pendingTool)
+	}
+	pt, ok := s.pendingTools[tc.Index]
+	if !ok {
+		id := tc.ID
+		if id == "" {
+			id = fmt.Sprintf("call_%d", tc.Index)
+		}
+		pt = &pendingTool{index: tc.Index, id: id, name: tc.Function.Name}
+		s.pendingTools[tc.Index] = pt
+		s.pendingOrder = append(s.pendingOrder, tc.Index)
+		s.hasToolCalls = true
+	} else {
+		if pt.id == "" && tc.ID != "" {
+			pt.id = tc.ID
+		}
+		if pt.name == "" && tc.Function.Name != "" {
+			pt.name = tc.Function.Name
+		}
+	}
+	if tc.Function.Arguments != "" {
+		pt.args.WriteString(tc.Function.Arguments)
+	}
+	return nil
 }
 
 func (s *streamDecoder) ensureBlock(kind blockKind, toolID, toolName string) []*ir.StreamEvent {
@@ -548,6 +625,10 @@ func (s *streamDecoder) ensureBlock(kind blockKind, toolID, toolName string) []*
 	return events
 }
 
+func (s *streamDecoder) Finished() bool {
+	return s.stopReason != ""
+}
+
 func (s *streamDecoder) Done() []*ir.StreamEvent {
 	var events []*ir.StreamEvent
 	if s.activeBlock != blockNone {
@@ -557,16 +638,43 @@ func (s *streamDecoder) Done() []*ir.StreamEvent {
 		})
 		s.activeBlock = blockNone
 	}
+	for _, idx := range s.pendingOrder {
+		pt := s.pendingTools[idx]
+		blkIdx := s.nextIndex
+		s.nextIndex++
+		events = append(events, &ir.StreamEvent{
+			Type:  ir.EventContentBlockStart,
+			Index: blkIdx,
+			Block: &ir.ContentBlock{Type: ir.BlockToolUse, ID: pt.id, Name: pt.name},
+		})
+		if pt.args.Len() > 0 {
+			events = append(events, &ir.StreamEvent{
+				Type:      ir.EventContentBlockDelta,
+				Index:     blkIdx,
+				DeltaJSON: pt.args.String(),
+			})
+		}
+		events = append(events, &ir.StreamEvent{
+			Type:  ir.EventContentBlockStop,
+			Index: blkIdx,
+		})
+	}
+	s.pendingTools = nil
+	s.pendingOrder = nil
+
 	if s.messageStarted {
 		sr := s.stopReason
 		if sr == "" {
 			sr = "end_turn"
 		}
+		if s.hasToolCalls && sr == "end_turn" {
+			sr = "tool_use"
+		}
 		events = append(events, &ir.StreamEvent{
-			Type:       ir.EventMessageDelta,
-			StopReason: sr,
-			Usage:           &s.usage,
-				SafeguardResults: s.safeguardResults,
+			Type:             ir.EventMessageDelta,
+			StopReason:       sr,
+			Usage:            &s.usage,
+			SafeguardResults: s.safeguardResults,
 		})
 		events = append(events, &ir.StreamEvent{
 			Type: ir.EventMessageStop,

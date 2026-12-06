@@ -15,14 +15,20 @@ import (
 	"xcc/internal/protocol"
 )
 
-const maxRequestBodyBytes = 32 << 20 // 32 MiB
+const (
+	maxRequestBodyBytes      = 32 << 20 // 32 MiB
+	defaultStreamIdleTimeout = 90 * time.Second
+	defaultPostFinishTimeout = 2 * time.Second
+)
 
 // Server is the protocol-agnostic HTTP/SSE proxy engine.
 type Server struct {
-	cfg    *config.Config
-	in     protocol.InboundCodec
-	out    protocol.OutboundCodec
-	client *http.Client
+	cfg               *config.Config
+	in                protocol.InboundCodec
+	out               protocol.OutboundCodec
+	client            *http.Client
+	streamIdleTimeout time.Duration
+	postFinishTimeout time.Duration
 }
 
 func New(cfg *config.Config, in protocol.InboundCodec, out protocol.OutboundCodec) *Server {
@@ -35,10 +41,12 @@ func New(cfg *config.Config, in protocol.InboundCodec, out protocol.OutboundCode
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
 	return &Server{
-		cfg:    cfg,
-		in:     in,
-		out:    out,
-		client: &http.Client{Transport: transport},
+		cfg:               cfg,
+		in:                in,
+		out:               out,
+		client:            &http.Client{Transport: transport},
+		streamIdleTimeout: defaultStreamIdleTimeout,
+		postFinishTimeout: defaultPostFinishTimeout,
 	}
 }
 
@@ -269,37 +277,109 @@ func (s *Server) handleStream(w http.ResponseWriter, body io.Reader, fallbackMod
 		flusher.Flush()
 	}
 
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
-			continue
+	lines := make(chan string, 16)
+	scanErr := make(chan error, 1)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+
+	go func() {
+		defer close(lines)
+		for scanner.Scan() {
+			select {
+			case lines <- scanner.Text():
+			case <-doneCh:
+				return
+			}
 		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" {
-			continue
+		if err := scanner.Err(); err != nil {
+			select {
+			case scanErr <- err:
+			default:
+			}
 		}
-		if data == "[DONE]" {
-			emit(decoder.Done())
+	}()
+
+	idleTimeout := s.streamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultStreamIdleTimeout
+	}
+	postFinishTimeout := s.postFinishTimeout
+	if postFinishTimeout <= 0 {
+		postFinishTimeout = defaultPostFinishTimeout
+	}
+	finishChecker, hasFinishChecker := decoder.(interface{ Finished() bool })
+
+	timer := time.NewTimer(idleTimeout)
+	defer timer.Stop()
+
+	resetTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		d := idleTimeout
+		if hasFinishChecker && finishChecker.Finished() {
+			d = postFinishTimeout
+		}
+		timer.Reset(d)
+	}
+
+	for {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				select {
+				case err := <-scanErr:
+					if s.cfg.Debug {
+						slog.Debug("stream read error", "err", err)
+					}
+					emit([]*ir.StreamEvent{{Type: ir.EventError, ErrorMessage: err.Error()}})
+					return nil
+				default:
+					emit(decoder.Done())
+					return nil
+				}
+			}
+			resetTimer()
+			if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "" {
+				continue
+			}
+			if data == "[DONE]" {
+				emit(decoder.Done())
+				return nil
+			}
+			events, err := decoder.Feed(data)
+			if err != nil {
+				if s.cfg.Debug {
+					slog.Debug("stream decode error", "err", err)
+				}
+				continue
+			}
+			emit(events)
+			if hasFinishChecker && finishChecker.Finished() {
+				resetTimer()
+			}
+		case <-timer.C:
+			if hasFinishChecker && finishChecker.Finished() {
+				if s.cfg.Debug {
+					slog.Debug("stream post-finish timeout waiting for [DONE], finalizing")
+				}
+				emit(decoder.Done())
+				return nil
+			}
+			if s.cfg.Debug {
+				slog.Debug("stream idle timeout")
+			}
+			emit([]*ir.StreamEvent{{Type: ir.EventError, ErrorMessage: "upstream stream idle timeout"}})
 			return nil
 		}
-		events, err := decoder.Feed(data)
-		if err != nil {
-			if s.cfg.Debug {
-				slog.Debug("stream decode error", "err", err)
-			}
-			continue
-		}
-		emit(events)
 	}
-	if err := scanner.Err(); err != nil {
-		if s.cfg.Debug {
-			slog.Debug("stream read error", "err", err)
-		}
-		emit([]*ir.StreamEvent{{Type: ir.EventError, ErrorMessage: err.Error()}})
-		return nil
-	}
-	emit(decoder.Done())
-	return nil
 }
 
 func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {

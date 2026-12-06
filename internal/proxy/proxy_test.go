@@ -1,11 +1,13 @@
 package proxy
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"xcc/internal/config"
 	"xcc/internal/ir"
@@ -15,21 +17,21 @@ import (
 
 func testConfig() *config.Config {
 	return &config.Config{
-		Bind:               "127.0.0.1",
-		Port:               "3000",
-		UpstreamBaseURL:    "http://127.0.0.1:1",
-		Model:              "default-model",
-		FallbackModels:     []string{"fallback-1", "fallback-2"},
-		AuthToken:          "secret-token",
-		ReasoningOverride:  "from-client",
+		Bind:              "127.0.0.1",
+		Port:              "3000",
+		UpstreamBaseURL:   "http://127.0.0.1:1",
+		Model:             "default-model",
+		FallbackModels:    []string{"fallback-1", "fallback-2"},
+		AuthToken:         "secret-token",
+		ReasoningOverride: "from-client",
 	}
 }
 
 func TestSelectModelAlwaysReturnsConfiguredModel(t *testing.T) {
 	cfg := testConfig()
 	cases := []struct {
-		req   string
-		want  string
+		req  string
+		want string
 	}{
 		{"claude-fable-4-5", "default-model"},
 		{"claude-opus-4-6", "default-model"},
@@ -56,7 +58,7 @@ func TestSelectModelNoOverridePassthroughsRequestModel(t *testing.T) {
 
 func TestApplyReasoningOverrideOff(t *testing.T) {
 	reqIR := &ir.Request{
-		Model:   "m",
+		Model:    "m",
 		Thinking: &ir.ThinkingConfig{Level: ir.ThinkingHigh, BudgetTokens: 8000},
 	}
 	applyReasoningOverride(reqIR, "off")
@@ -84,7 +86,7 @@ func TestApplyReasoningOverrideForce(t *testing.T) {
 
 func TestApplyReasoningOverrideFromClientLeavesUntouched(t *testing.T) {
 	reqIR := &ir.Request{
-		Model:   "m",
+		Model:    "m",
 		Thinking: &ir.ThinkingConfig{Level: ir.ThinkingMedium, BudgetTokens: 4096},
 	}
 	applyReasoningOverride(reqIR, "from-client")
@@ -143,9 +145,9 @@ func TestForwardOnceStripsAnthropicSpecificFields(t *testing.T) {
 	defer upstream.Close()
 
 	cfg := &config.Config{
-		UpstreamBaseURL: upstream.URL,
-		UpstreamAPIKey:  "test-key",
-		AuthToken:       "secret-token",
+		UpstreamBaseURL:   upstream.URL,
+		UpstreamAPIKey:    "test-key",
+		AuthToken:         "secret-token",
 		ReasoningOverride: "from-client",
 	}
 	s := New(cfg, anthropic.New(), openai.New())
@@ -179,5 +181,59 @@ func TestCheckAuthInvalid(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer wrong-token")
 	if err := s.checkAuth(r); err == nil {
 		t.Error("checkAuth invalid token should fail")
+	}
+}
+
+func TestStreamPostFinishTimeoutWithoutDone(t *testing.T) {
+	// Upstream sends a tool_calls chunk with finish_reason="tool_calls" and keeps
+	// the connection open without sending [DONE]. The proxy should finalize
+	// cleanly after postFinishTimeout instead of hanging.
+	release := make(chan struct{})
+	defer close(release)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"id\":\"c1\",\"model\":\"m1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"Bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+		fl.Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		UpstreamBaseURL:   upstream.URL,
+		ReasoningOverride: "from-client",
+	}
+	s := New(cfg, anthropic.New(), openai.New())
+	s.streamIdleTimeout = 500 * time.Millisecond
+	s.postFinishTimeout = 50 * time.Millisecond
+
+	body := `{"model":"claude-sonnet-4-5","stream":true,"messages":[{"role":"user","content":"run ls"}]}`
+	r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		s.handleMessages(w, r)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleMessages hung waiting for [DONE]")
+	}
+
+	out := w.Body.String()
+	if !strings.Contains(out, `"stop_reason":"tool_use"`) {
+		t.Fatalf("expected stop_reason tool_use in SSE output, got:\n%s", out)
+	}
+	if !strings.Contains(out, `"type":"message_stop"`) {
+		t.Fatalf("expected message_stop in SSE output, got:\n%s", out)
 	}
 }
