@@ -104,3 +104,29 @@ func TestEncodeResponseDefaults(t *testing.T) {
 		t.Fatalf("unexpected defaults: id=%v stop_reason=%v", m["id"], m["stop_reason"])
 	}
 }
+
+func TestDecodeRequestEmptyToolResultContent(t *testing.T) {
+	body := `{
+		"model": "claude-sonnet-4-5",
+		"messages": [
+			{
+				"role": "user",
+				"content": [
+					{"type": "tool_result", "tool_use_id": "call_1", "content": ""}
+				]
+			}
+		]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	c := New()
+	got, err := c.DecodeRequest(req, []byte(body))
+	if err != nil {
+		t.Fatalf("DecodeRequest failed: %v", err)
+	}
+	if len(got.Messages) != 1 || len(got.Messages[0].Content) != 1 {
+		t.Fatalf("unexpected messages: %+v", got.Messages)
+	}
+	if got.Messages[0].Content[0].Content != "" {
+		t.Fatalf("expected empty string tool_result content, got %q", got.Messages[0].Content[0].Content)
+	}
+}

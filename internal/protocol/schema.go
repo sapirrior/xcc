@@ -37,7 +37,37 @@ func cleanSchemaMap(m map[string]interface{}, stripAdditionalProps bool) {
 			}
 		}
 	}
-	if items, ok := m["items"].(map[string]interface{}); ok {
+	if !stripAdditionalProps {
+		if ap, ok := m["additionalProperties"].(map[string]interface{}); ok {
+			cleanSchemaMap(ap, stripAdditionalProps)
+		}
+	}
+	for _, defsKey := range []string{"$defs", "definitions"} {
+		if defs, ok := m[defsKey].(map[string]interface{}); ok {
+			for _, v := range defs {
+				if sub, ok := v.(map[string]interface{}); ok {
+					cleanSchemaMap(sub, stripAdditionalProps)
+				}
+			}
+		}
+	}
+	for _, combKey := range []string{"anyOf", "oneOf", "allOf"} {
+		if list, ok := m[combKey].([]interface{}); ok {
+			for _, item := range list {
+				if sub, ok := item.(map[string]interface{}); ok {
+					cleanSchemaMap(sub, stripAdditionalProps)
+				}
+			}
+		}
+	}
+	switch items := m["items"].(type) {
+	case map[string]interface{}:
 		cleanSchemaMap(items, stripAdditionalProps)
+	case []interface{}:
+		for _, item := range items {
+			if sub, ok := item.(map[string]interface{}); ok {
+				cleanSchemaMap(sub, stripAdditionalProps)
+			}
+		}
 	}
 }

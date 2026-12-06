@@ -5,15 +5,25 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 
 	"xcc/internal/ir"
 	"xcc/internal/protocol"
 )
 
-// Codec implements protocol.OutboundCodec for OpenAI Chat Completions API.
-type Codec struct{}
+const maxSchemaCacheEntries = 512
 
-func New() *Codec { return &Codec{} }
+// Codec implements protocol.OutboundCodec for OpenAI Chat Completions API.
+type Codec struct {
+	schemaMu    sync.RWMutex
+	schemaCache map[string]json.RawMessage
+}
+
+func New() *Codec {
+	return &Codec{
+		schemaCache: make(map[string]json.RawMessage),
+	}
+}
 
 func (c *Codec) Name() string { return "openai-completions" }
 
@@ -121,7 +131,7 @@ func (c *Codec) EncodeRequest(req *ir.Request) ([]byte, error) {
 	if len(req.Tools) > 0 {
 		var tools []chatTool
 		for _, t := range req.Tools {
-			params := normalizeSchema(t.InputSchema)
+			params := c.normalizeSchema(t.InputSchema)
 			tools = append(tools, chatTool{
 				Type: "function",
 				Function: chatToolDef{
@@ -154,25 +164,29 @@ func (c *Codec) EncodeRequest(req *ir.Request) ([]byte, error) {
 	return json.Marshal(payload)
 }
 
-func normalizeSchema(raw json.RawMessage) json.RawMessage {
+func (c *Codec) normalizeSchema(raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return json.RawMessage(`{"type":"object","properties":{}}`)
 	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return raw
+	key := string(raw)
+	c.schemaMu.RLock()
+	if cached, ok := c.schemaCache[key]; ok {
+		c.schemaMu.RUnlock()
+		return cached
 	}
-	delete(m, "$schema")
-	if t, ok := m["type"].(string); ok && t == "object" {
-		if _, hasProps := m["properties"]; !hasProps {
-			m["properties"] = map[string]interface{}{}
-		}
+	c.schemaMu.RUnlock()
+
+	normalized := protocol.NormalizeSchema(raw, false)
+
+	c.schemaMu.Lock()
+	if c.schemaCache == nil {
+		c.schemaCache = make(map[string]json.RawMessage)
 	}
-	out, err := json.Marshal(m)
-	if err != nil {
-		return raw
+	if len(c.schemaCache) < maxSchemaCacheEntries {
+		c.schemaCache[key] = normalized
 	}
-	return out
+	c.schemaMu.Unlock()
+	return normalized
 }
 
 func translateToolChoice(raw json.RawMessage) interface{} {
@@ -312,9 +326,11 @@ func translateMessage(m ir.Message) []chatMessage {
 	if len(tcs) > 0 {
 		msg.ToolCalls = tcs
 	}
-	if msg.Content != nil || len(msg.ToolCalls) > 0 {
-		out = append(out, msg)
+	if msg.Content == nil && len(msg.ToolCalls) == 0 {
+		// Preserve assistant turn (e.g. thinking-only turn) so role alternation holds.
+		msg.Content = json.RawMessage(`""`)
 	}
+	out = append(out, msg)
 	return out
 }
 
@@ -410,11 +426,12 @@ const (
 	blockTool
 )
 
-type pendingTool struct {
-	index int
-	id    string
-	name  string
-	args  strings.Builder
+type openToolBlock struct {
+	blockIndex    int
+	id            string
+	synthesizedID bool
+	name          string
+	closed        bool
 }
 
 type streamDecoder struct {
@@ -423,11 +440,9 @@ type streamDecoder struct {
 	activeBlock      blockKind
 	activeIndex      int
 	nextIndex        int
-	activeToolIdx    int
-	activeToolID     string
 	hasToolCalls     bool
-	pendingTools     map[int]*pendingTool
-	pendingOrder     []int
+	openTools        map[int]*openToolBlock
+	openToolList     []*openToolBlock
 	stopReason       string
 	usage            ir.Usage
 	safeguardResults json.RawMessage
@@ -526,74 +541,86 @@ func (s *streamDecoder) Feed(data string) ([]*ir.StreamEvent, error) {
 }
 
 func (s *streamDecoder) handleToolDelta(tc toolCall) []*ir.StreamEvent {
-	// If we are not currently in a tool block, or we are in the same tool index,
-	// stream directly.
-	if s.activeBlock != blockTool {
-		id := tc.ID
-		if id == "" {
-			id = fmt.Sprintf("call_%d", tc.Index)
-		}
-		s.activeToolIdx = tc.Index
-		s.hasToolCalls = true
-		events := s.ensureBlock(blockTool, id, tc.Function.Name)
-		if tc.Function.Arguments != "" {
-			events = append(events, &ir.StreamEvent{
-				Type:      ir.EventContentBlockDelta,
-				Index:     s.activeIndex,
-				DeltaJSON: tc.Function.Arguments,
-			})
-		}
-		return events
+	var events []*ir.StreamEvent
+	// Close any active non-tool block (thinking/text) before emitting tool events.
+	if s.activeBlock != blockNone && s.activeBlock != blockTool {
+		events = append(events, &ir.StreamEvent{
+			Type:  ir.EventContentBlockStop,
+			Index: s.activeIndex,
+		})
+		s.activeBlock = blockNone
 	}
 
-	if tc.Index == s.activeToolIdx {
-		// Same active tool call: only start a new block if a distinct non-empty ID
-		// appears on the same index (some providers reuse index 0 sequentially).
-		var events []*ir.StreamEvent
-		if tc.ID != "" && tc.ID != s.activeToolID {
-			events = append(events, s.ensureBlock(blockTool, tc.ID, tc.Function.Name)...)
-		}
-		if tc.Function.Arguments != "" {
-			events = append(events, &ir.StreamEvent{
-				Type:      ir.EventContentBlockDelta,
-				Index:     s.activeIndex,
-				DeltaJSON: tc.Function.Arguments,
-			})
-		}
-		return events
+	if s.openTools == nil {
+		s.openTools = make(map[int]*openToolBlock)
 	}
 
-	// Parallel tool call with a different index while another tool is active:
-	// buffer it so interleaved chunks don't corrupt the active block's JSON.
-	if s.pendingTools == nil {
-		s.pendingTools = make(map[int]*pendingTool)
-	}
-	pt, ok := s.pendingTools[tc.Index]
-	if !ok {
+	ot, exists := s.openTools[tc.Index]
+	if !exists || ot.closed {
 		id := tc.ID
+		synth := false
 		if id == "" {
 			id = fmt.Sprintf("call_%d", tc.Index)
+			synth = true
 		}
-		pt = &pendingTool{index: tc.Index, id: id, name: tc.Function.Name}
-		s.pendingTools[tc.Index] = pt
-		s.pendingOrder = append(s.pendingOrder, tc.Index)
+		ot = &openToolBlock{
+			blockIndex:    s.nextIndex,
+			id:            id,
+			synthesizedID: synth,
+			name:          tc.Function.Name,
+		}
+		s.nextIndex++
+		s.openTools[tc.Index] = ot
+		s.openToolList = append(s.openToolList, ot)
 		s.hasToolCalls = true
-	} else {
-		if pt.id == "" && tc.ID != "" {
-			pt.id = tc.ID
-		}
-		if pt.name == "" && tc.Function.Name != "" {
-			pt.name = tc.Function.Name
+
+		events = append(events, &ir.StreamEvent{
+			Type:  ir.EventContentBlockStart,
+			Index: ot.blockIndex,
+			Block: &ir.ContentBlock{Type: ir.BlockToolUse, ID: ot.id, Name: ot.name},
+		})
+	} else if tc.ID != "" && tc.ID != ot.id {
+		if ot.synthesizedID {
+			// Real ID arrived on a subsequent chunk for the same tool call.
+			ot.id = tc.ID
+			ot.synthesizedID = false
+		} else {
+			// Sequential tool call reusing the same tc.Index: close old, start new.
+			ot.closed = true
+			events = append(events, &ir.StreamEvent{
+				Type:  ir.EventContentBlockStop,
+				Index: ot.blockIndex,
+			})
+			ot = &openToolBlock{
+				blockIndex: s.nextIndex,
+				id:         tc.ID,
+				name:       tc.Function.Name,
+			}
+			s.nextIndex++
+			s.openTools[tc.Index] = ot
+			s.openToolList = append(s.openToolList, ot)
+			s.hasToolCalls = true
+
+			events = append(events, &ir.StreamEvent{
+				Type:  ir.EventContentBlockStart,
+				Index: ot.blockIndex,
+				Block: &ir.ContentBlock{Type: ir.BlockToolUse, ID: ot.id, Name: ot.name},
+			})
 		}
 	}
+
 	if tc.Function.Arguments != "" {
-		pt.args.WriteString(tc.Function.Arguments)
+		events = append(events, &ir.StreamEvent{
+			Type:      ir.EventContentBlockDelta,
+			Index:     ot.blockIndex,
+			DeltaJSON: tc.Function.Arguments,
+		})
 	}
-	return nil
+	return events
 }
 
 func (s *streamDecoder) ensureBlock(kind blockKind, toolID, toolName string) []*ir.StreamEvent {
-	if s.activeBlock == kind && (kind != blockTool || s.activeToolID == toolID) {
+	if s.activeBlock == kind {
 		return nil
 	}
 	var events []*ir.StreamEvent
@@ -606,7 +633,6 @@ func (s *streamDecoder) ensureBlock(kind blockKind, toolID, toolName string) []*
 	s.activeIndex = s.nextIndex
 	s.nextIndex++
 	s.activeBlock = kind
-	s.activeToolID = toolID
 
 	var blk *ir.ContentBlock
 	switch kind {
@@ -614,8 +640,6 @@ func (s *streamDecoder) ensureBlock(kind blockKind, toolID, toolName string) []*
 		blk = &ir.ContentBlock{Type: ir.BlockThinking}
 	case blockText:
 		blk = &ir.ContentBlock{Type: ir.BlockText}
-	case blockTool:
-		blk = &ir.ContentBlock{Type: ir.BlockToolUse, ID: toolID, Name: toolName}
 	}
 	events = append(events, &ir.StreamEvent{
 		Type:  ir.EventContentBlockStart,
@@ -638,29 +662,17 @@ func (s *streamDecoder) Done() []*ir.StreamEvent {
 		})
 		s.activeBlock = blockNone
 	}
-	for _, idx := range s.pendingOrder {
-		pt := s.pendingTools[idx]
-		blkIdx := s.nextIndex
-		s.nextIndex++
-		events = append(events, &ir.StreamEvent{
-			Type:  ir.EventContentBlockStart,
-			Index: blkIdx,
-			Block: &ir.ContentBlock{Type: ir.BlockToolUse, ID: pt.id, Name: pt.name},
-		})
-		if pt.args.Len() > 0 {
+	for _, ot := range s.openToolList {
+		if !ot.closed {
+			ot.closed = true
 			events = append(events, &ir.StreamEvent{
-				Type:      ir.EventContentBlockDelta,
-				Index:     blkIdx,
-				DeltaJSON: pt.args.String(),
+				Type:  ir.EventContentBlockStop,
+				Index: ot.blockIndex,
 			})
 		}
-		events = append(events, &ir.StreamEvent{
-			Type:  ir.EventContentBlockStop,
-			Index: blkIdx,
-		})
 	}
-	s.pendingTools = nil
-	s.pendingOrder = nil
+	s.openTools = nil
+	s.openToolList = nil
 
 	if s.messageStarted {
 		sr := s.stopReason

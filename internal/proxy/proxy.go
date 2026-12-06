@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	maxRequestBodyBytes      = 32 << 20 // 32 MiB
-	defaultStreamIdleTimeout = 90 * time.Second
-	defaultPostFinishTimeout = 2 * time.Second
+	maxRequestBodyBytes        = 32 << 20 // 32 MiB
+	defaultResponseHdrTimeout  = 5 * time.Minute
+	defaultStreamIdleTimeout   = 90 * time.Second
+	defaultPostFinishTimeout   = 2 * time.Second
 )
 
 // Server is the protocol-agnostic HTTP/SSE proxy engine.
@@ -38,7 +39,7 @@ func New(cfg *config.Config, in protocol.InboundCodec, out protocol.OutboundCode
 		MaxIdleConnsPerHost:   20,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 60 * time.Second,
+		ResponseHeaderTimeout: defaultResponseHdrTimeout,
 	}
 	return &Server{
 		cfg:               cfg,
@@ -142,6 +143,9 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	modelsToTry := append([]string{reqIR.Model}, s.cfg.FallbackModels...)
 	var lastErr error
 	for _, m := range modelsToTry {
+		if r.Context().Err() != nil {
+			return
+		}
 		reqIR.Model = m
 		if err := s.forwardOnce(w, r, reqIR); err != nil {
 			lastErr = err
@@ -170,6 +174,11 @@ func (s *Server) forwardOnce(w http.ResponseWriter, r *http.Request, reqIR *ir.R
 		return fmt.Errorf("build request: %w", err)
 	}
 	upReq.Header.Set("Content-Type", "application/json")
+	if reqIR.Stream {
+		upReq.Header.Set("Accept", "text/event-stream")
+		upReq.Header.Set("Accept-Encoding", "identity")
+		upReq.Header.Set("Cache-Control", "no-cache")
+	}
 	s.out.ApplyAuth(upReq.Header, s.cfg.UpstreamAPIKey, reqIR)
 
 	if s.cfg.Debug {
@@ -265,8 +274,7 @@ func (s *Server) handleStream(w http.ResponseWriter, body io.Reader, fallbackMod
 	w.WriteHeader(http.StatusOK)
 
 	decoder := s.out.NewStreamDecoder(fallbackModel)
-	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	reader := bufio.NewReaderSize(body, 64*1024)
 
 	emit := func(events []*ir.StreamEvent) {
 		for _, ev := range events {
@@ -284,17 +292,24 @@ func (s *Server) handleStream(w http.ResponseWriter, body io.Reader, fallbackMod
 
 	go func() {
 		defer close(lines)
-		for scanner.Scan() {
-			select {
-			case lines <- scanner.Text():
-			case <-doneCh:
-				return
+		for {
+			line, err := reader.ReadString('\n')
+			if len(line) > 0 {
+				line = strings.TrimRight(line, "\r\n")
+				select {
+				case lines <- line:
+				case <-doneCh:
+					return
+				}
 			}
-		}
-		if err := scanner.Err(); err != nil {
-			select {
-			case scanErr <- err:
-			default:
+			if err != nil {
+				if err != io.EOF {
+					select {
+					case scanErr <- err:
+					default:
+					}
+				}
+				return
 			}
 		}
 	}()

@@ -237,3 +237,48 @@ func TestStreamPostFinishTimeoutWithoutDone(t *testing.T) {
 		t.Fatalf("expected message_stop in SSE output, got:\n%s", out)
 	}
 }
+
+func TestStreamLargeSSELineOver1MiB(t *testing.T) {
+	// Upstream emits a single SSE data line > 1 MiB (e.g. a huge tool call chunk).
+	bigArg := strings.Repeat("a", 1200*1024)
+	var capturedHeader http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedHeader = r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, "data: {\"id\":\"c1\",\"model\":\"m1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_big\",\"function\":{\"name\":\"Write\",\"arguments\":\"{\\\"content\\\":\\\"%s\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n", bigArg)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	cfg := &config.Config{
+		UpstreamBaseURL:   upstream.URL,
+		ReasoningOverride: "from-client",
+	}
+	s := New(cfg, anthropic.New(), openai.New())
+
+	body := `{"model":"claude-sonnet-4-5","stream":true,"messages":[{"role":"user","content":"write"}]}`
+	r := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+
+	s.handleMessages(w, r)
+
+	if capturedHeader.Get("Accept") != "text/event-stream" {
+		t.Fatalf("expected Accept=text/event-stream, got %q", capturedHeader.Get("Accept"))
+	}
+	if capturedHeader.Get("Accept-Encoding") != "identity" {
+		t.Fatalf("expected Accept-Encoding=identity, got %q", capturedHeader.Get("Accept-Encoding"))
+	}
+
+	out := w.Body.String()
+	if strings.Contains(out, "token too long") {
+		t.Fatalf("SSE reader failed on >1MiB line: %s", out)
+	}
+	if !strings.Contains(out, bigArg) {
+		t.Fatal("expected >1MiB tool argument payload to be streamed intact")
+	}
+	if !strings.Contains(out, `"type":"message_stop"`) {
+		t.Fatal("expected message_stop at end of stream")
+	}
+}

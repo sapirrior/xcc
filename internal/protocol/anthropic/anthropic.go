@@ -136,12 +136,17 @@ func (c *Codec) DecodeRequest(r *http.Request, body []byte) (*ir.Request, error)
 }
 
 func parseSystem(raw json.RawMessage) string {
+	s, _ := parseTextOrBlocks(raw)
+	return s
+}
+
+func parseTextOrBlocks(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
-		return ""
+		return "", true
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+		return s, true
 	}
 	var blocks []apiContentBlock
 	if err := json.Unmarshal(raw, &blocks); err == nil {
@@ -151,9 +156,9 @@ func parseSystem(raw json.RawMessage) string {
 				parts = append(parts, b.Text)
 			}
 		}
-		return strings.Join(parts, "\n")
+		return strings.Join(parts, "\n"), true
 	}
-	return ""
+	return "", false
 }
 
 func parseContentBlocks(raw json.RawMessage) ([]ir.ContentBlock, error) {
@@ -179,8 +184,9 @@ func parseContentBlocks(raw json.RawMessage) ([]ir.ContentBlock, error) {
 			IsError:   b.IsError,
 		}
 		if b.Type == string(ir.BlockToolResult) && len(b.Content) > 0 {
-			cb.Content = parseSystem(b.Content)
-			if cb.Content == "" {
+			if text, ok := parseTextOrBlocks(b.Content); ok {
+				cb.Content = text
+			} else {
 				cb.Content = string(b.Content)
 			}
 		}
